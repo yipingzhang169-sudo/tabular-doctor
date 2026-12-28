@@ -1,4 +1,6 @@
 """NUL compatibility tests, including an emulated pre-3.11 CSV reader."""
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -38,8 +40,19 @@ class LegacyNulTests(unittest.TestCase):
         return subprocess.run([*command, *map(str, args)], env=env,
                               capture_output=True, text=True, encoding="utf-8", timeout=15)
 
+    def read_nul_rows(self, path, delimiter):
+        # The legacy stdlib writer may quote NUL-containing fields even when
+        # newer versions do not. Validate logical values, not optional quotes.
+        # This fixed marker is independent of the production reader and is
+        # absent from these fixtures; replacing it restores the expected NULs.
+        text = path.read_bytes().decode("utf-8")
+        marker = "\ufffd"
+        self.assertNotIn(marker, text)
+        rows = csv.reader(io.StringIO(text.replace("\x00", marker), newline=""),
+                          delimiter=delimiter, strict=True)
+        return [[cell.replace(marker, "\x00") for cell in row] for row in rows]
+
     def test_nul_roundtrip_with_quotes_multiline_and_private_use_characters(self):
-        # Compare bytes since old native readers cannot read NUL fields.
         text = 'id;note\r\n1;"a\x00b;\ue000\r\nquote ""inside"""\r\n2;\ue001\x00\r\n'
         path = self.root / "nul.csv"
         path.write_bytes(text.encode("utf-8"))
@@ -54,7 +67,10 @@ class LegacyNulTests(unittest.TestCase):
                 out = self.root / ("legacy.csv" if legacy else "native.csv")
                 result = self.cli("normalize", path, out, legacy=legacy)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(out.read_bytes(), text.encode("utf-8"))
+                self.assertEqual(self.read_nul_rows(out, ";"), [
+                    ["id", "note"], ["1", 'a\x00b;\ue000\r\nquote "inside"'],
+                    ["2", "\ue001\x00"],
+                ])
                 self.assertEqual(path.read_bytes(), text.encode("utf-8"))
 
     def test_legacy_nul_field_limit_and_strict_quotes(self):
@@ -87,7 +103,8 @@ class LegacyNulTests(unittest.TestCase):
         out = self.root / "private-out.csv"
         result = self.cli("normalize", path, out, "--delimiter", "\ue000", legacy=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(path.read_bytes(), out.read_bytes())
+        self.assertEqual(self.read_nul_rows(out, "\ue000"), [["a", "b"], ["1", "x\x00\ue001"]])
+        self.assertEqual(path.read_bytes(), "a\ue000b\r\n1\ue000x\x00\ue001\r\n".encode("utf-8"))
 
 
 if __name__ == "__main__":
