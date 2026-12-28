@@ -83,13 +83,79 @@ def read_text(path: Path, encoding: Encoding) -> io.TextIOWrapper:
         raise
 
 
+def _csv_accepts_nul() -> bool:
+    """Python's csv reader first accepted NUL characters in Python 3.11."""
+    try:
+        next(csv.reader(["\x00"]))
+    except csv.Error:
+        return False
+    return True
+
+
+_CSV_ACCEPTS_NUL = _csv_accepts_nul()
+
+
+class _RestoredRows:
+    """Restore one-to-one NUL substitutions without changing line counts."""
+
+    def __init__(self, reader, sentinel):
+        self.reader = reader
+        self.sentinel = sentinel
+
+    @property
+    def line_num(self):
+        return self.reader.line_num
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return [field.replace(self.sentinel, "\x00") for field in next(self.reader)]
+
+
+def _csv_reader(stream, delimiter):
+    """Keep strict CSV semantics on legacy Python without losing NULs.
+
+    Prescan the seekable text stream only when its native reader rejects
+    NUL. Replace each NUL with a single unused, non-syntax code point,
+    then restore it in the parsed fields. One-to-one substitution preserves
+    field-size limits, quoting, and record/physical-line positions.
+    """
+    if _CSV_ACCEPTS_NUL:
+        return csv.reader(stream, delimiter=delimiter, strict=True)
+
+    position = stream.tell()
+    candidates = {chr(i) for i in range(0xD800, 0xF900)}
+    candidates.discard(delimiter)
+    has_nul = False
+    for chunk in iter(lambda: stream.read(SAMPLE_CHARS), ""):
+        has_nul = has_nul or "\x00" in chunk
+        candidates.difference_update(chunk)
+    stream.seek(position)
+    if not has_nul:
+        return csv.reader(stream, delimiter=delimiter, strict=True)
+    if not candidates:
+        raise ValueError("cannot safely parse NULs: no unused compatibility character")
+
+    sentinel = min(candidates)
+
+    def escaped_lines():
+        for line in stream:
+            # Fail safely if the file changed since the prescan.
+            if sentinel in line:
+                raise ValueError("input changed during NUL compatibility scan")
+            yield line.replace("\x00", sentinel)
+
+    return _RestoredRows(csv.reader(escaped_lines(), delimiter=delimiter, strict=True), sentinel)
+
+
 def detect_delimiter(sample: str, truncated: bool, extension: str) -> tuple[str, str]:
     preferred = "\t" if extension.lower() == ".tsv" else ","
     candidates = [preferred] + [c for c in [",", "\t", ";", "|"] if c != preferred]
     best = None
     winner = preferred
     for delimiter in candidates:
-        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter, strict=True)
+        reader = _csv_reader(io.StringIO(sample, newline=""), delimiter)
         widths = []
         try:
             for row in reader:
@@ -152,7 +218,7 @@ def inspect_file(path: Path, *, encoding: Optional[str] = None,
             examples.append({"kind": kind, **details})
 
     with read_text(path, enc) as stream:
-        reader = csv.reader(stream, delimiter=delim, strict=True)
+        reader = _csv_reader(stream, delim)
         for row in reader:
             rows += 1
             line = reader.line_num
@@ -222,7 +288,7 @@ def normalize_file(source: Path, target: Path, *, encoding: Optional[str] = None
             # an embedded CR on reread. Choose canonical CRLF deliberately.
             writer = csv.writer(output, delimiter=out_delim, lineterminator="\r\n")
             with read_text(source, enc) as stream:
-                reader = csv.reader(stream, delimiter=delim, strict=True)
+                reader = _csv_reader(stream, delim)
                 for row in reader:
                     writer.writerow(row)
                     rows += 1
