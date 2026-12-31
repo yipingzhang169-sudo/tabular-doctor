@@ -201,7 +201,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_version(self):
-        self.assertEqual(self.cli("--version").stdout.strip(), "0.1.0")
+        self.assertEqual(self.cli("--version").stdout.strip(), "1.0.0")
 
 
 if __name__ == "__main__":
